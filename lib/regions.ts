@@ -84,12 +84,10 @@ export class Regions {
   public constructor(shapes: readonly Shape[]) {
     this.entities = new Map(shapes.map(shape => [ shape.label, entities(shape) ]));
     const regions = new Map<string, Region>();
+    // Every witness matches the pattern it comes from, so it is the entity of at least one shape.
     for (const witness of this.witnesses()) {
-      const members = this.shapesOf(witness);
-      if (members.length > 0) {
-        const region = this.region(members);
-        regions.set(region.iri, region);
-      }
+      const region = this.region(this.shapesOf(witness));
+      regions.set(region.iri, region);
     }
     this.regions = new Map([ ...regions.entries() ].sort(([ left ], [ right ]) => left.localeCompare(right)));
   }

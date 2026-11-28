@@ -52,10 +52,3 @@ export function shapeIndex(manifest: Manifest): IndexEntry[] {
  * this value is a placeholder to be confirmed.
  */
 export const SI = 'https://shapeIndex.com#';
-
-/** The shape index in Turtle, with the shape index vocabulary. */
-export function shapeIndexTurtle(index: readonly IndexEntry[], iri: string): string {
-  const entries = index.flatMap(entry => entry.endpoints.map(endpoint =>
-    `  si:entry [ a si:Entry ; si:shape <${entry.shape.label}> ; si:subweb <${endpoint}> ]`));
-  return `@prefix si: <${SI}> .\n\n<${iri}>\n  a si:ShapeIndex ;\n${entries.join(' ;\n')} .\n`;
-}

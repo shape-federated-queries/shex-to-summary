@@ -11,8 +11,13 @@
  *
  * Shapes with blank entities are not pruned, since their entities cannot be selected by an IRI filter, which
  * keeps every region for them.
+ *
+ * A query that fails keeps what it would have pruned, which keeps the selection sound: a failed SELECT keeps every
+ * region of its predicate, a failed ASK counts as a positive answer. The failures are counted (`errors`).
  */
 import { readFileSync, writeFileSync } from 'node:fs';
+import type { SafePromise } from 'result-interface';
+import { error, isError, result } from 'result-interface';
 import type { IndexEntry, Reach } from './lcg';
 import { reachableRegions, reachKey } from './lcg';
 import type { Pattern } from './regions';
@@ -23,10 +28,12 @@ const CHUNK = 200;
 export interface ReachFile {
   readonly created: string;
   readonly entries: readonly { shape: string; predicate: string; regions: readonly string[] }[];
+  /** The queries that failed, whose regions were kept. */
+  readonly errors?: number;
 }
 
-export type Select = (endpoint: string, query: string) => Promise<string[]>;
-export type Ask = (endpoint: string, query: string) => Promise<boolean>;
+export type Select = (endpoint: string, query: string) => SafePromise<string[]>;
+export type Ask = (endpoint: string, query: string) => SafePromise<boolean>;
 
 export async function askReach(
   index: readonly IndexEntry[],
@@ -37,6 +44,7 @@ export async function askReach(
   const regions = new Regions(index.map(entry => entry.shape));
   const endpoints = new Map(index.map(entry => [ entry.shape.label, entry.endpoints ]));
   const entries: { shape: string; predicate: string; regions: string[] }[] = [];
+  const failures = { count: 0 };
   for (const entry of index) {
     const patterns = regions.entities.get(entry.shape.label)!;
     const blank = entry.shape.target.kind !== 'authority' && entry.shape.stems === undefined;
@@ -61,32 +69,55 @@ export async function askReach(
         continue;
       }
       const objects = new Map<string, Set<string>>();
+      let unknown = false;
       for (const endpoint of entry.endpoints) {
-        for (const object of await select(endpoint, objectsQuery(patterns, predicate))) {
+        const found = await select(endpoint, objectsQuery(patterns, predicate));
+        if (isError(found)) {
+          failures.count++;
+          unknown = true;
+          continue;
+        }
+        for (const object of found.value) {
           const region = regions.regionOf(object);
           if (region !== undefined && reachable.has(region.iri)) {
             objects.set(region.iri, (objects.get(region.iri) ?? new Set()).add(object));
           }
         }
       }
+      if (unknown) {
+        // Without every object of the predicate, no region can be ruled out.
+        entries.push({ shape: entry.shape.label, predicate, regions: [ ...reachable ].sort() });
+        continue;
+      }
       const kept: string[] = [];
       for (const [ region, candidates ] of [ ...objects.entries() ].sort(([ a ], [ b ]) => a.localeCompare(b))) {
-        const targets = new Set(regions.regions.get(region)!.shapes.flatMap(shape => endpoints.get(shape) ?? []));
-        if (await anySubject([ ...targets ].sort(), [ ...candidates ].sort(), ask)) {
+        const targets = new Set(regions.regions.get(region)!.shapes.flatMap(shape => endpoints.get(shape)!));
+        if (await anySubject([ ...targets ].sort(), [ ...candidates ].sort(), ask, failures)) {
           kept.push(region);
         }
       }
       entries.push({ shape: entry.shape.label, predicate, regions: kept });
     }
   }
-  return { created: now().toISOString(), entries };
+  return { created: now().toISOString(), entries, errors: failures.count };
 }
 
-async function anySubject(endpoints: readonly string[], objects: readonly string[], ask: Ask): Promise<boolean> {
+/** Whether an endpoint has one of the objects as a subject; a failed ASK query counts as a positive answer. */
+async function anySubject(
+  endpoints: readonly string[],
+  objects: readonly string[],
+  ask: Ask,
+  failures: { count: number },
+): Promise<boolean> {
   for (const endpoint of endpoints) {
     for (let start = 0; start < objects.length; start += CHUNK) {
       const values = objects.slice(start, start + CHUNK).map(object => `<${object}>`).join(' ');
-      if (await ask(endpoint, `ASK { VALUES ?o { ${values} } ?o ?q ?v }`)) {
+      const answer = await ask(endpoint, `ASK { VALUES ?o { ${values} } ?o ?q ?v }`);
+      if (isError(answer)) {
+        failures.count++;
+        return true;
+      }
+      if (answer.value) {
         return true;
       }
     }
@@ -102,25 +133,39 @@ export function objectsQuery(patterns: readonly Pattern[], predicate: string): s
   return `SELECT DISTINCT ?o WHERE { ?x <${predicate}> ?o FILTER(isIRI(?x) && isIRI(?o) && (${entity})) }`;
 }
 
-async function sparql(endpoint: string, query: string): Promise<unknown> {
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/sparql-results+json' },
-    body: new URLSearchParams({ query }),
-  });
-  if (!response.ok) {
-    throw new Error(`${endpoint}: HTTP ${response.status} for ${query}`);
+/** The JSON results of a query, or an error when the request fails, times out or answers an HTTP error. */
+async function sparql(endpoint: string, query: string, timeout: number): SafePromise<unknown> {
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/sparql-results+json' },
+      body: new URLSearchParams({ query }),
+      signal: AbortSignal.timeout(timeout),
+    });
+    if (!response.ok) {
+      return error(new Error(`${endpoint}: HTTP ${response.status} for ${query}`));
+    }
+    return result(await response.json());
+  } catch (cause: unknown) {
+    return error(new Error(`${endpoint}: ${String(cause)} for ${query}`));
   }
-  return response.json();
 }
 
-export async function sparqlSelect(endpoint: string, query: string): Promise<string[]> {
-  const results = await sparql(endpoint, query) as { results: { bindings: { o: { value: string } }[] } };
-  return results.results.bindings.map(binding => binding.o.value);
+/** The query timeout of the ASK reach, in milliseconds (\`SHEX_TO_SUMMARY_TIMEOUT\`, 10 minutes by default). */
+const TIMEOUT = Number(process.env.SHEX_TO_SUMMARY_TIMEOUT ?? 600_000);
+
+export async function sparqlSelect(endpoint: string, query: string): SafePromise<string[]> {
+  const results = await sparql(endpoint, query, TIMEOUT);
+  if (isError(results)) {
+    return results;
+  }
+  return result((results.value as { results: { bindings: { o: { value: string } }[] } }).results.bindings
+    .map(binding => binding.o.value));
 }
 
-export async function sparqlAsk(endpoint: string, query: string): Promise<boolean> {
-  return (await sparql(endpoint, query) as { boolean: boolean }).boolean;
+export async function sparqlAsk(endpoint: string, query: string): SafePromise<boolean> {
+  const results = await sparql(endpoint, query, TIMEOUT);
+  return isError(results) ? results : result((results.value as { boolean: boolean }).boolean);
 }
 
 export function writeReach(path: string, reach: ReachFile): void {

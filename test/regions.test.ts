@@ -1,3 +1,4 @@
+import { error, result } from 'result-interface';
 import { describe, expect, it } from 'vitest';
 import { askReach, objectsQuery } from '../lib/ask_reach';
 import { buildLcgs } from '../lib/lcg';
@@ -112,12 +113,12 @@ describe('askReach', () => {
       index,
       (endpoint, query) => {
         queries.push(`${endpoint} ${query}`);
-        return Promise.resolve(endpoint === 'http://e/A' && query.includes('<http://p/x>') ?
+        return Promise.resolve(result(endpoint === 'http://e/A' && query.includes('<http://p/x>') ?
           [ 'http://bio2rdf.org/chebi:1', 'http://bio2rdf.org/kegg:2', 'http://nowhere/3' ] :
-          []);
+          []));
       },
-      (endpoint, query) => Promise.resolve(endpoint === 'http://e/B' &&
-        query.includes('<http://bio2rdf.org/chebi:1>')),
+      (endpoint, query) => Promise.resolve(result(endpoint === 'http://e/B' &&
+        query.includes('<http://bio2rdf.org/chebi:1>'))),
       () => new Date('2026-11-24T00:00:00Z'),
     );
     expect(reach).toEqual({
@@ -127,7 +128,38 @@ describe('askReach', () => {
         { shape: 'http://s/B', predicate: 'http://p/y', regions: [] },
         { shape: 'http://s/C', predicate: 'http://p/z', regions: [] },
       ],
+      errors: 0,
     });
     expect(queries[0]).toBe(`http://e/A ${objectsQuery(regions.entities.get('http://s/A')!, 'http://p/x')}`);
+  });
+
+  it('keeps every region of a predicate whose objects cannot be retrieved, and a region whose ASK fails', async() => {
+    const index = shapes().map(shape => ({ shape, endpoints: [ `http://e/${shape.label.slice(-1)}` ] }));
+    const regions = new Regions(index.map(entry => entry.shape));
+    const shared = regions.regionOf('http://bio2rdf.org/chebi:1')!.iri;
+    const failedSelect = await askReach(
+      index,
+      endpoint => Promise.resolve(endpoint === 'http://e/A' ? error(new Error('timeout')) : result([])),
+      () => Promise.resolve(result(false)),
+      () => new Date('2026-11-24T00:00:00Z'),
+    );
+    expect(failedSelect.entries[0]).toEqual({
+      shape: 'http://s/A',
+      predicate: 'http://p/x',
+      // Every region an IRI can be in: the bio2rdf IRIs of A only, those shared with B, and those of C.
+      regions: [ 'http://bio2rdf.org/kegg:2', 'http://bio2rdf.org/chebi:1', 'http://other.org/x' ]
+        .map(iri => regions.regionOf(iri)!.iri).sort(),
+    });
+    expect(failedSelect.errors).toBe(1);
+    const failedAsk = await askReach(
+      index,
+      (endpoint, query) => Promise.resolve(result(endpoint === 'http://e/A' && query.includes('<http://p/x>') ?
+        [ 'http://bio2rdf.org/chebi:1' ] :
+        [])),
+      () => Promise.resolve(error(new Error('HTTP 500'))),
+      () => new Date('2026-11-24T00:00:00Z'),
+    );
+    expect(failedAsk.entries[0]).toEqual({ shape: 'http://s/A', predicate: 'http://p/x', regions: [ shared ] });
+    expect(failedAsk.errors).toBe(1);
   });
 });
