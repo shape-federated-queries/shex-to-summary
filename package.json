@@ -6,7 +6,7 @@
   "module": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
-    "build:bundle": "bun build lib/*.ts --outdir dist --sourcemap --packages external",
+    "build:bundle": "bun build lib/index.ts lib/cli.ts --outdir dist --sourcemap --target node --packages external",
     "build:types": "tsc --build tsconfig.build.json",
     "build": "bun run build:bundle && bun run build:types",
     "build:clean": "tsc --build tsconfig.build.json --clean",
@@ -21,13 +21,16 @@
     "typescript": "^5"
   },
   "dependencies": {
+    "@shexjs/parser": "1.0.0-alpha.25",
+    "n3": "1.17.5",
     "rdf-data-factory": "^2.0.2",
     "result-interface": "^2.3.3"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@rdfjs/types": "^2.0.1",
-    "@shexjs/parser": "1.0.0-alpha.25",
+    "@types/n3": "1.21.1",
+    "@types/node": "^26.6.6",
     "@types/shexj": "^2.1.7",
     "@vitest/coverage-v8": "4.1.0",
     "eslint": "^10.0.3",
@@ -37,5 +40,8 @@
     "typescript": "^5",
     "typescript-eslint": "^8.57.1",
     "vitest": "^4.1.0"
+  },
+  "bin": {
+    "shex-to-summary": "dist/cli.js"
   }
 }
