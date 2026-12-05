@@ -135,11 +135,11 @@ minutes by default) keeps what it would have pruned: a failed SELECT keeps every
 ASK counts as a positive answer. The failures are values of
 [result-interface](https://github.com/constraintAutomaton/result-interface-ts), counted in the reach (`errors`).
 
-The queries are sent concurrently, at most `SHEX_TO_SUMMARY_CONCURRENCY` at once (16 by default): the (shape,
-predicate) pairs, the endpoints of a shape, and the ASK queries of a region, once per endpoint and chunk of 200
-objects. The regions kept do not depend on it. Once an ASK query of a region is positive, those not sent yet are
-skipped, so with more queries at once, more of them are sent before the positive answer, and more failures can be
-counted.
+The queries are sent concurrently, at most `SHEX_TO_SUMMARY_CONCURRENCY` at once to each endpoint (16 by default),
+every endpoint at the same time: the (shape, predicate) pairs, the endpoints of a shape, and the ASK queries of a
+region, once per endpoint and chunk of 200 objects. The regions kept do not depend on it. Once an ASK query of a
+region is positive, those not sent yet are skipped, so with more queries at once, more of them are sent before the
+positive answer, and more failures can be counted.
 
 The shape index vocabulary namespace (`SI` in `index_file.ts`), and the properties `si:schema`, `si:targets`,
 `si:reach`, `si:created`, `si:errors`, `si:predicate` and `si:region`, are placeholders, to be checked against the

@@ -151,55 +151,74 @@ describe('askReach', () => {
         .map(iri => regions.regionOf(iri)!.iri).sort(),
     });
     expect(failedSelect.errors).toBe(1);
-    const failedAsk = (concurrency: number): ReturnType<typeof askReach> => askReach(
+    const failedAsk = await askReach(
       index,
       (endpoint, query) => Promise.resolve(result(endpoint === 'http://e/A' && query.includes('<http://p/x>') ?
         [ 'http://bio2rdf.org/chebi:1' ] :
         [])),
       () => Promise.resolve(error(new Error('HTTP 500'))),
       () => new Date('2026-11-24T00:00:00Z'),
-      concurrency,
+      1,
     );
-    // The region of chebi:1 is shared by A and B, so it is asked to both endpoints. One at a time, the first failure
-    // keeps the region and the second ASK is skipped; together, both are sent and fail.
-    const sequential = await failedAsk(1);
-    expect(sequential.entries[0]).toEqual({ shape: 'http://s/A', predicate: 'http://p/x', regions: [ shared ] });
-    expect(sequential.errors).toBe(1);
-    const concurrent = await failedAsk(16);
-    expect(concurrent.entries[0]).toEqual({ shape: 'http://s/A', predicate: 'http://p/x', regions: [ shared ] });
-    expect(concurrent.errors).toBe(2);
+    expect(failedAsk.entries[0]).toEqual({ shape: 'http://s/A', predicate: 'http://p/x', regions: [ shared ] });
+    // The region of chebi:1 is shared by A and B: its ASK goes to both endpoints, each at the same time as the other.
+    expect(failedAsk.errors).toBe(2);
   });
 
-  it('gives the same reach at every concurrency, and skips the ASK queries after a positive one', async() => {
-    const index = shapes().map(shape => ({ shape, endpoints: [ `http://e/${shape.label.slice(-1)}`, 'http://e/Z' ] }));
-    // 450 objects of the region of chebi:1, asked in three chunks to each of its endpoints, sorted: A, B and the shared
-    // Z. Only B has one, the last object in sorted order, so the last chunk asked to B is the positive one.
+  // Every shape on one endpoint, whose objects of http://p/x are 450 IRIs of the region of chebi:1, asked in three
+  // chunks to that endpoint; only the first object in sorted order is a subject there.
+  const oneEndpoint = async(concurrency: number): Promise<{ reach: Awaited<ReturnType<typeof askReach>>; asked: number }> => {
     const objects = Array.from({ length: 450 }, (_, i) => `http://bio2rdf.org/chebi:${i}`);
-    const last = [ ...objects ].sort().at(-1)!;
-    const reach = async(concurrency: number): Promise<{ reach: Awaited<ReturnType<typeof askReach>>; asked: number }> => {
-      let asked = 0;
-      const file = await askReach(
-        index,
-        (endpoint, query) => Promise.resolve(result(endpoint === 'http://e/A' && query.includes('<http://p/x>') ?
-          objects :
-          [])),
-        (endpoint, query) => {
-          asked++;
-          return Promise.resolve(result(endpoint === 'http://e/B' && query.includes(`<${last}>`)));
-        },
-        () => new Date('2026-11-24T00:00:00Z'),
-        concurrency,
-      );
-      return { reach: file, asked };
-    };
-    const one = await reach(1);
-    const many = await reach(16);
+    const first = [ ...objects ].sort()[0]!;
+    let asked = 0;
+    const reach = await askReach(
+      shapes().map(shape => ({ shape, endpoints: [ 'http://e/1' ] })),
+      (_, query) => Promise.resolve(result(query.includes('<http://p/x>') ? objects : [])),
+      (_, query) => {
+        asked++;
+        return Promise.resolve(result(query.includes(`<${first}>`)));
+      },
+      () => new Date('2026-11-24T00:00:00Z'),
+      concurrency,
+    );
+    return { reach, asked };
+  };
+
+  it('gives the same reach at every concurrency, and skips the ASK queries after a positive one', async() => {
+    const one = await oneEndpoint(1);
+    const many = await oneEndpoint(16);
     expect(many.reach).toEqual(one.reach);
     expect(one.reach.entries.find(entry => entry.shape === 'http://s/A')!.regions).toHaveLength(1);
-    // One at a time, the three chunks on A, then those on B up to the positive one, and none on Z.
-    expect(one.asked).toBe(6);
-    // Together, all nine are sent before any answer.
-    expect(many.asked).toBe(9);
+    // One at a time, the first chunk is positive, and the two others are skipped.
+    expect(one.asked).toBe(1);
+    // Together, the three are sent before any answer.
+    expect(many.asked).toBe(3);
+  });
+
+  it('limits the queries at once per endpoint, every endpoint at the same time', async() => {
+    const index = shapes().map(shape => ({ shape, endpoints: [ `http://e/${shape.label.slice(-1)}`, 'http://e/Z' ] }));
+    const active = new Map<string, number>();
+    const most = new Map<string, number>();
+    let mostOverall = 0;
+    const slow = async<T>(endpoint: string, value: T): Promise<T> => {
+      active.set(endpoint, (active.get(endpoint) ?? 0) + 1);
+      most.set(endpoint, Math.max(most.get(endpoint) ?? 0, active.get(endpoint)!));
+      mostOverall = Math.max(mostOverall, [ ...active.values() ].reduce((sum, count) => sum + count, 0));
+      await new Promise(resolve => setTimeout(resolve, 1));
+      active.set(endpoint, active.get(endpoint)! - 1);
+      return value;
+    };
+    await askReach(
+      index,
+      endpoint => slow(endpoint, result([ 'http://bio2rdf.org/chebi:1', 'http://bio2rdf.org/kegg:2' ])),
+      endpoint => slow(endpoint, result(false)),
+      () => new Date('2026-11-24T00:00:00Z'),
+      1,
+    );
+    expect([ ...most.entries() ].sort()).toEqual([
+      [ 'http://e/A', 1 ], [ 'http://e/B', 1 ], [ 'http://e/C', 1 ], [ 'http://e/Z', 1 ],
+    ]);
+    expect(mostOverall).toBe(4);
   });
 });
 

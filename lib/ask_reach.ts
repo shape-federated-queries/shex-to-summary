@@ -15,8 +15,9 @@
  * A query that fails keeps what it would have pruned, which keeps the selection sound: a failed SELECT keeps every
  * region of its predicate, a failed ASK counts as a positive answer. The failures are counted (`errors`).
  *
- * The queries are sent concurrently, at most `concurrency` at once: the (shape, predicate) pairs, the endpoints of a
- * shape, and the ASK queries of a region (its endpoints and chunks of objects). The result does not depend on it.
+ * The queries are sent concurrently, at most `concurrency` at once to each endpoint, every endpoint at the same time:
+ * the (shape, predicate) pairs, the endpoints of a shape, and the ASK queries of a region (its endpoints and chunks of
+ * objects). The result does not depend on it.
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { SafePromise } from 'result-interface';
@@ -28,7 +29,7 @@ import { Regions } from './regions';
 
 const CHUNK = 200;
 
-/** The number of queries the ASK reach sends at once (`SHEX_TO_SUMMARY_CONCURRENCY`, 16 by default). */
+/** The number of queries the ASK reach sends at once to each endpoint (`SHEX_TO_SUMMARY_CONCURRENCY`, 16 by default). */
 export const CONCURRENCY = Number(process.env.SHEX_TO_SUMMARY_CONCURRENCY ?? 16);
 
 /** Runs the tasks given to it at most `concurrency` at once, the others waiting in the order they were given. */
@@ -55,7 +56,21 @@ export function limiter(concurrency: number): <T>(task: () => Promise<T>) => Pro
   };
 }
 
-type Run = <T>(task: () => Promise<T>) => Promise<T>;
+/** Runs a query task for an endpoint, at most `concurrency` at once per endpoint. */
+type Run = <T>(endpoint: string, task: () => Promise<T>) => Promise<T>;
+
+/** A limiter per endpoint. */
+function perEndpoint(concurrency: number): Run {
+  const limiters = new Map<string, <T>(task: () => Promise<T>) => Promise<T>>();
+  return (endpoint, task) => {
+    let limit = limiters.get(endpoint);
+    if (limit === undefined) {
+      limit = limiter(concurrency);
+      limiters.set(endpoint, limit);
+    }
+    return limit(task);
+  };
+}
 
 /** A (shape, predicate) whose reachable regions are pruned. */
 interface Pruning {
@@ -112,7 +127,7 @@ export async function askReach(
       }
     }
   }
-  const run = limiter(concurrency);
+  const run = perEndpoint(concurrency);
   const entries = await Promise.all(prunings.map(pruning =>
     prune(pruning, regions, endpoints, select, ask, run, failures)));
   return { created: now().toISOString(), entries, errors: failures.count };
@@ -130,7 +145,7 @@ async function prune(
 ): Promise<{ shape: string; predicate: string; regions: string[] }> {
   const { shape, patterns, predicate, reachable } = pruning;
   const found = await Promise.all(pruning.endpoints.map(endpoint =>
-    run(() => select(endpoint, objectsQuery(patterns, predicate)))));
+    run(endpoint, () => select(endpoint, objectsQuery(patterns, predicate)))));
   const objects = new Map<string, Set<string>>();
   let unknown = false;
   for (const answer of found) {
@@ -178,7 +193,7 @@ async function anySubject(
     }
   }
   let positive = false;
-  await Promise.all(queries.map(([ endpoint, query ]) => run(async() => {
+  await Promise.all(queries.map(([ endpoint, query ]) => run(endpoint, async() => {
     if (positive) {
       return;
     }
