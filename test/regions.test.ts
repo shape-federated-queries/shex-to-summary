@@ -1,6 +1,6 @@
 import { error, result } from 'result-interface';
 import { describe, expect, it } from 'vitest';
-import { askReach, objectsQuery } from '../lib/ask_reach';
+import { askReach, limiter, objectsQuery } from '../lib/ask_reach';
 import { buildLcgs } from '../lib/lcg';
 import { entities, intersect, Regions } from '../lib/regions';
 import { parseShExC, readShapes, type Shape } from '../lib/shapes';
@@ -151,15 +151,92 @@ describe('askReach', () => {
         .map(iri => regions.regionOf(iri)!.iri).sort(),
     });
     expect(failedSelect.errors).toBe(1);
-    const failedAsk = await askReach(
+    const failedAsk = (concurrency: number): ReturnType<typeof askReach> => askReach(
       index,
       (endpoint, query) => Promise.resolve(result(endpoint === 'http://e/A' && query.includes('<http://p/x>') ?
         [ 'http://bio2rdf.org/chebi:1' ] :
         [])),
       () => Promise.resolve(error(new Error('HTTP 500'))),
       () => new Date('2026-11-24T00:00:00Z'),
+      concurrency,
     );
-    expect(failedAsk.entries[0]).toEqual({ shape: 'http://s/A', predicate: 'http://p/x', regions: [ shared ] });
-    expect(failedAsk.errors).toBe(1);
+    // The region of chebi:1 is shared by A and B, so it is asked to both endpoints. One at a time, the first failure
+    // keeps the region and the second ASK is skipped; together, both are sent and fail.
+    const sequential = await failedAsk(1);
+    expect(sequential.entries[0]).toEqual({ shape: 'http://s/A', predicate: 'http://p/x', regions: [ shared ] });
+    expect(sequential.errors).toBe(1);
+    const concurrent = await failedAsk(16);
+    expect(concurrent.entries[0]).toEqual({ shape: 'http://s/A', predicate: 'http://p/x', regions: [ shared ] });
+    expect(concurrent.errors).toBe(2);
+  });
+
+  it('gives the same reach at every concurrency, and skips the ASK queries after a positive one', async() => {
+    const index = shapes().map(shape => ({ shape, endpoints: [ `http://e/${shape.label.slice(-1)}`, 'http://e/Z' ] }));
+    // 450 objects of the region of chebi:1, asked in three chunks to each of its endpoints, sorted: A, B and the shared
+    // Z. Only B has one, the last object in sorted order, so the last chunk asked to B is the positive one.
+    const objects = Array.from({ length: 450 }, (_, i) => `http://bio2rdf.org/chebi:${i}`);
+    const last = [ ...objects ].sort().at(-1)!;
+    const reach = async(concurrency: number): Promise<{ reach: Awaited<ReturnType<typeof askReach>>; asked: number }> => {
+      let asked = 0;
+      const file = await askReach(
+        index,
+        (endpoint, query) => Promise.resolve(result(endpoint === 'http://e/A' && query.includes('<http://p/x>') ?
+          objects :
+          [])),
+        (endpoint, query) => {
+          asked++;
+          return Promise.resolve(result(endpoint === 'http://e/B' && query.includes(`<${last}>`)));
+        },
+        () => new Date('2026-11-24T00:00:00Z'),
+        concurrency,
+      );
+      return { reach: file, asked };
+    };
+    const one = await reach(1);
+    const many = await reach(16);
+    expect(many.reach).toEqual(one.reach);
+    expect(one.reach.entries.find(entry => entry.shape === 'http://s/A')!.regions).toHaveLength(1);
+    // One at a time, the three chunks on A, then those on B up to the positive one, and none on Z.
+    expect(one.asked).toBe(6);
+    // Together, all nine are sent before any answer.
+    expect(many.asked).toBe(9);
+  });
+});
+
+describe('limiter', () => {
+  it('runs at most the given number of tasks at once, the others in the order given', async() => {
+    const run = limiter(2);
+    const events: string[] = [];
+    let active = 0;
+    let most = 0;
+    const releases: (() => void)[] = [];
+    const task = (name: string) => run(async() => {
+      active++;
+      most = Math.max(most, active);
+      events.push(`start ${name}`);
+      await new Promise<void>(resolve => releases.push(resolve));
+      active--;
+      events.push(`end ${name}`);
+      return name;
+    });
+    const all = Promise.all([ task('a'), task('b'), task('c'), task('d') ]);
+    await Promise.resolve();
+    expect(events).toEqual([ 'start a', 'start b' ]);
+    releases.shift()!();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(events).toEqual([ 'start a', 'start b', 'end a', 'start c' ]);
+    while (releases.length > 0) {
+      releases.shift()!();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    expect(await all).toEqual([ 'a', 'b', 'c', 'd' ]);
+    expect(most).toBe(2);
+    expect(events).toEqual([ 'start a', 'start b', 'end a', 'start c', 'end b', 'start d', 'end c', 'end d' ]);
+  });
+
+  it('passes the failure of a task on, and frees its place', async() => {
+    const run = limiter(1);
+    await expect(run(() => Promise.reject(new Error('boom')))).rejects.toThrow('boom');
+    expect(await run(() => Promise.resolve(1))).toBe(1);
   });
 });

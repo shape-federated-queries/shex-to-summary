@@ -14,6 +14,9 @@
  *
  * A query that fails keeps what it would have pruned, which keeps the selection sound: a failed SELECT keeps every
  * region of its predicate, a failed ASK counts as a positive answer. The failures are counted (`errors`).
+ *
+ * The queries are sent concurrently, at most `concurrency` at once: the (shape, predicate) pairs, the endpoints of a
+ * shape, and the ASK queries of a region (its endpoints and chunks of objects). The result does not depend on it.
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { SafePromise } from 'result-interface';
@@ -24,6 +27,44 @@ import type { Pattern } from './regions';
 import { Regions } from './regions';
 
 const CHUNK = 200;
+
+/** The number of queries the ASK reach sends at once (`SHEX_TO_SUMMARY_CONCURRENCY`, 16 by default). */
+export const CONCURRENCY = Number(process.env.SHEX_TO_SUMMARY_CONCURRENCY ?? 16);
+
+/** Runs the tasks given to it at most `concurrency` at once, the others waiting in the order they were given. */
+export function limiter(concurrency: number): <T>(task: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async<T>(task: () => Promise<T>): Promise<T> => {
+    if (active < concurrency) {
+      active++;
+    } else {
+      // An ending task hands its place over, so that no new task takes it in between.
+      await new Promise<void>(resolve => waiting.push(resolve));
+    }
+    try {
+      return await task();
+    } finally {
+      const next = waiting.shift();
+      if (next === undefined) {
+        active--;
+      } else {
+        next();
+      }
+    }
+  };
+}
+
+type Run = <T>(task: () => Promise<T>) => Promise<T>;
+
+/** A (shape, predicate) whose reachable regions are pruned. */
+interface Pruning {
+  readonly shape: string;
+  readonly endpoints: readonly string[];
+  readonly patterns: readonly Pattern[];
+  readonly predicate: string;
+  readonly reachable: ReadonlySet<string>;
+}
 
 export interface ReachFile {
   readonly created: string;
@@ -40,10 +81,11 @@ export async function askReach(
   select: Select = sparqlSelect,
   ask: Ask = sparqlAsk,
   now: () => Date = () => new Date(),
+  concurrency: number = CONCURRENCY,
 ): Promise<ReachFile> {
   const regions = new Regions(index.map(entry => entry.shape));
   const endpoints = new Map(index.map(entry => [ entry.shape.label, entry.endpoints ]));
-  const entries: { shape: string; predicate: string; regions: string[] }[] = [];
+  const prunings: Pruning[] = [];
   const failures = { count: 0 };
   for (const entry of index) {
     const patterns = regions.entities.get(entry.shape.label)!;
@@ -65,64 +107,88 @@ export async function askReach(
       }
     }
     for (const [ predicate, reachable ] of [ ...predicates.entries() ].sort(([ a ], [ b ]) => a.localeCompare(b))) {
-      if (reachable.size === 0) {
-        continue;
+      if (reachable.size > 0) {
+        prunings.push({ shape: entry.shape.label, endpoints: entry.endpoints, patterns, predicate, reachable });
       }
-      const objects = new Map<string, Set<string>>();
-      let unknown = false;
-      for (const endpoint of entry.endpoints) {
-        const found = await select(endpoint, objectsQuery(patterns, predicate));
-        if (isError(found)) {
-          failures.count++;
-          unknown = true;
-          continue;
-        }
-        for (const object of found.value) {
-          const region = regions.regionOf(object);
-          if (region !== undefined && reachable.has(region.iri)) {
-            objects.set(region.iri, (objects.get(region.iri) ?? new Set()).add(object));
-          }
-        }
-      }
-      if (unknown) {
-        // Without every object of the predicate, no region can be ruled out.
-        entries.push({ shape: entry.shape.label, predicate, regions: [ ...reachable ].sort() });
-        continue;
-      }
-      const kept: string[] = [];
-      for (const [ region, candidates ] of [ ...objects.entries() ].sort(([ a ], [ b ]) => a.localeCompare(b))) {
-        const targets = new Set(regions.regions.get(region)!.shapes.flatMap(shape => endpoints.get(shape)!));
-        if (await anySubject([ ...targets ].sort(), [ ...candidates ].sort(), ask, failures)) {
-          kept.push(region);
-        }
-      }
-      entries.push({ shape: entry.shape.label, predicate, regions: kept });
     }
   }
+  const run = limiter(concurrency);
+  const entries = await Promise.all(prunings.map(pruning =>
+    prune(pruning, regions, endpoints, select, ask, run, failures)));
   return { created: now().toISOString(), entries, errors: failures.count };
 }
 
-/** Whether an endpoint has one of the objects as a subject; a failed ASK query counts as a positive answer. */
+/** The regions of a (shape, predicate) that the ASK queries keep. */
+async function prune(
+  pruning: Pruning,
+  regions: Regions,
+  endpoints: ReadonlyMap<string, readonly string[]>,
+  select: Select,
+  ask: Ask,
+  run: Run,
+  failures: { count: number },
+): Promise<{ shape: string; predicate: string; regions: string[] }> {
+  const { shape, patterns, predicate, reachable } = pruning;
+  const found = await Promise.all(pruning.endpoints.map(endpoint =>
+    run(() => select(endpoint, objectsQuery(patterns, predicate)))));
+  const objects = new Map<string, Set<string>>();
+  let unknown = false;
+  for (const answer of found) {
+    if (isError(answer)) {
+      failures.count++;
+      unknown = true;
+      continue;
+    }
+    for (const object of answer.value) {
+      const region = regions.regionOf(object);
+      if (region !== undefined && reachable.has(region.iri)) {
+        objects.set(region.iri, (objects.get(region.iri) ?? new Set()).add(object));
+      }
+    }
+  }
+  if (unknown) {
+    // Without every object of the predicate, no region can be ruled out.
+    return { shape, predicate, regions: [ ...reachable ].sort() };
+  }
+  const candidates = [ ...objects.entries() ].sort(([ a ], [ b ]) => a.localeCompare(b));
+  const positive = await Promise.all(candidates.map(([ region, objectsOfRegion ]) => {
+    const targets = new Set(regions.regions.get(region)!.shapes.flatMap(other => endpoints.get(other)!));
+    return anySubject([ ...targets ].sort(), [ ...objectsOfRegion ].sort(), ask, run, failures);
+  }));
+  return { shape, predicate, regions: candidates.filter((_, i) => positive[i]).map(([ region ]) => region) };
+}
+
+/**
+ * Whether an endpoint has one of the objects as a subject; a failed ASK query counts as a positive answer. The ASK
+ * queries (per endpoint, per chunk of objects) are sent concurrently; once one is positive, those not sent yet are
+ * skipped.
+ */
 async function anySubject(
   endpoints: readonly string[],
   objects: readonly string[],
   ask: Ask,
+  run: Run,
   failures: { count: number },
 ): Promise<boolean> {
+  const queries: [string, string][] = [];
   for (const endpoint of endpoints) {
     for (let start = 0; start < objects.length; start += CHUNK) {
       const values = objects.slice(start, start + CHUNK).map(object => `<${object}>`).join(' ');
-      const answer = await ask(endpoint, `ASK { VALUES ?o { ${values} } ?o ?q ?v }`);
-      if (isError(answer)) {
-        failures.count++;
-        return true;
-      }
-      if (answer.value) {
-        return true;
-      }
+      queries.push([ endpoint, `ASK { VALUES ?o { ${values} } ?o ?q ?v }` ]);
     }
   }
-  return false;
+  let positive = false;
+  await Promise.all(queries.map(([ endpoint, query ]) => run(async() => {
+    if (positive) {
+      return;
+    }
+    const answer = await ask(endpoint, query);
+    if (isError(answer)) {
+      failures.count++;
+    }
+    positive ||= isError(answer) || answer.value;
+  })));
+  return positive;
 }
 
 /** The query retrieving the IRI objects of `predicate` for the entities of a shape. */
